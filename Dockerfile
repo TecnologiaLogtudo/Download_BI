@@ -5,8 +5,13 @@ WORKDIR /app
 
 # Dependencias Python
 # Usando o requirements.txt da raiz se existir, ou o específico da conectividade
+ARG GITHUB_TOKEN
 COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt
+RUN if [ -n "$GITHUB_TOKEN" ]; then \
+      git config --global url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "https://github.com/"; \
+    fi \
+    && pip install --no-cache-dir -r /tmp/requirements.txt \
+    && rm -f /root/.gitconfig
 
 # Garante binarios do Chromium
 RUN playwright install chromium
