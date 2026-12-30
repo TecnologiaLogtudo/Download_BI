@@ -1,15 +1,51 @@
 import os
-import time
+from pathlib import Path
 from typing import Any, Dict
 
+from bsoft_auth import BSoftAuthConfig, BSoftAuthenticator, load_dotenv_if_present
 from dotenv import load_dotenv
 
-from Conectividade.playwright_vps_connect import PlaywrightVPSConfig, PlaywrightVPSClient
 from Automacao.config_loader import carregar_mapeamento, obter_origem_mapeamento
-from Automacao.identificador_erros import verificar_erro_login
 from Automacao.logger_config import get_logger
+from Conectividade.playwright_vps_connect import PlaywrightVPSClient, PlaywrightVPSConfig
 
 logger = get_logger(__name__)
+
+
+def _is_login_or_mfa_url(url: str) -> bool:
+    """Retorna True se a URL indicar redirecionamento para login ou tela de 2FA."""
+    return (
+        "authentication.php" in url
+        or "montaTelaDuploFator" in url
+        or url.rstrip("/") in {"https://logtudo.e-login.net", "https://e-login.net"}
+    )
+
+
+def _resolver_mfa_secret() -> str:
+    """Obtém o segredo TOTP de BSOFT_MFA_SECRET ou LOGTUDO_MFA_SECRET."""
+    load_dotenv_if_present()
+    secret = (
+        os.getenv("BSOFT_MFA_SECRET", "").strip()
+        or os.getenv("LOGTUDO_MFA_SECRET", "").strip()
+    )
+    if not secret:
+        raise ValueError(
+            "Segredo MFA ausente: defina BSOFT_MFA_SECRET (ou LOGTUDO_MFA_SECRET) no .env ou ambiente."
+        )
+    return secret
+
+
+def _injetar_cookies_sessao(page: Any, auth: BSoftAuthenticator) -> None:
+    """Carrega storage_state salvo (ou autentica via 2FA) e injeta os cookies no contexto."""
+    state = auth.session_store.load(auth.config.usuario)
+    if state is None:
+        auth.renovar_sessao()
+        state = auth.session_store.load(auth.config.usuario)
+
+    cookies = (state or {}).get("cookies") or []
+    if not cookies:
+        raise RuntimeError("Nenhum cookie obtido após autenticação via bsoft-auth.")
+    page.context.add_cookies(cookies)
 
 
 def realizar_login_na_pagina(
@@ -18,108 +54,68 @@ def realizar_login_na_pagina(
     senha: str,
     mapeamento: Dict[str, Any] | None = None,
     debug: bool = True,
+    authenticator: BSoftAuthenticator | None = None,
 ) -> None:
-    """
-    Executa o login usando uma página Playwright já inicializada com lógica de tentativa dupla.
-
-    Args:
-        page: Instância da página Playwright em uso.
-        usuario: Usuário para login.
-        senha: Senha para login.
-        mapeamento: Configuração carregada (opcional).
-        debug: Se True, exibe mais informações de debug.
-    """
+    """Autentica no BSoft com 2FA via bsoft-auth e injeta a sessão na página Playwright."""
     config_login = mapeamento or carregar_mapeamento()
-    url_login = config_login["urls"]["login"]
-    sel_usuario = config_login["selectors"]["campo_usuario"]
-    sel_senha = config_login["selectors"]["campo_senha"]
-    sel_entrar = config_login["selectors"]["botao_entrar"]
+    url_login = str(config_login.get("urls", {}).get("login") or "https://logtudo.e-login.net")
 
     if debug:
         origem = obter_origem_mapeamento()
         logger.info("Configuração carregada de: %s", origem)
 
-    def tentar_login(tentativa):
-        logger.info("Tentativa %s de login...", tentativa)
-        logger.info("Acessando a URL de login...")
-        page.goto(url_login, wait_until="domcontentloaded")
-        
-        logger.info("Aguardando página carregar completamente...")
-        time.sleep(2)
+    auth = authenticator
+    if auth is None:
+        mfa_secret = _resolver_mfa_secret()
+        session_path = Path(os.getenv("BSOFT_SESSION_PATH", "data/sessao_bsoft.json").strip())
+        headless_env = os.getenv("HEADLESS", "true").lower() == "true"
+        cfg = BSoftAuthConfig(
+            usuario=usuario,
+            senha=senha,
+            mfa_secret=mfa_secret,
+            base_url=url_login,
+            session_path=session_path,
+            headless=headless_env,
+        )
+        auth = BSoftAuthenticator(cfg)
 
-        page.wait_for_selector(sel_usuario, timeout=10000)
-        page.locator(sel_usuario).fill(usuario)
-        page.locator(sel_senha).fill(senha)
-        
-        logger.info("Clicando no botão Entrar...")
-        page.locator(sel_entrar).click()
+    url_destino = f"{auth.config.base_url}/versoes/versao5.0/"
 
-        logger.info("Aguardando navegação ou erro...")
-        time.sleep(3) # Tempo para processar e mostrar erro se houver
+    for tentativa in (1, 2):
+        _injetar_cookies_sessao(page, auth)
+        page.goto(url_destino, wait_until="domcontentloaded")
+        if not _is_login_or_mfa_url(page.url):
+            logger.info("✓ Login com 2FA concluído com sucesso via bsoft-auth!")
+            return
 
-        erro = verificar_erro_login(page, config_login)
-        if erro:
-            logger.warning("Erro de login detectado na tentativa %s: %s", tentativa, erro)
-            return False, erro
-            
-        logger.info("Tentativa %s concluída (sem erro imediato).", tentativa)
-        return True, None
+        logger.warning(
+            "Sessão salva redirecionou para login/2FA (tentativa %s); renovando via bsoft-auth...",
+            tentativa,
+        )
+        auth.renovar_sessao()
 
-    # Primeira tentativa
-    sucesso, motivo = tentar_login(1)
-    
-    if not sucesso:
-        logger.warning("Re-tentando login pela segunda vez...")
-        sucesso, motivo = tentar_login(2)
-        
-        if not sucesso:
-            log_msg = f"FALHA CRÍTICA NO LOGIN: Após duas tentativas, o login falhou pelo motivo: {motivo}"
-            logger.error(log_msg)
-            raise Exception(log_msg)
-
-    logger.info("Aguardando navegação final...")
-    try:
-        page.wait_for_load_state("load", timeout=15000)
-    except Exception:
-        logger.warning("Timeout no 'load', continuando mesmo assim...")
-
-    time.sleep(2)
-    logger.info("✓ Login concluído com sucesso!")
+    raise RuntimeError(
+        f"FALHA CRÍTICA NO LOGIN: sessão continuou inválida após renovação (URL: {page.url})."
+    )
 
 
 def realizar_login(usuario: str, senha: str, headless: bool = False, debug: bool = True) -> None:
-    """
-    Executa o login no Logtudo.
-    
-    Args:
-        usuario: Usuário para login
-        senha: Senha para login
-        headless: Se True, executa sem exibir a janela do navegador
-        debug: Se True, exibe mais informações de debug
-    """
+    """Executa o login no Logtudo com suporte a 2FA."""
     mapeamento = carregar_mapeamento()
-
     config = PlaywrightVPSConfig(headless=headless, timeout_ms=60000)
 
     with PlaywrightVPSClient(config) as client:
-        page = client.page
-
-        try:
-            realizar_login_na_pagina(
-                page=page,
-                usuario=usuario,
-                senha=senha,
-                mapeamento=mapeamento,
-                debug=debug,
-            )
-        except Exception as e:
-            logger.exception("Erro durante login")
-            raise
+        realizar_login_na_pagina(
+            page=client.page,
+            usuario=usuario,
+            senha=senha,
+            mapeamento=mapeamento,
+            debug=debug,
+        )
 
 
 if __name__ == "__main__":
     load_dotenv()
-    usuario = os.getenv("LOGTUDO_USER", "ATUALIZARBI")
+    usuario = os.getenv("LOGTUDO_USER", "automacao")
     senha = os.getenv("LOGTUDO_PASS", "sua_senha_aqui")
-    # Desativar headless e ativar debug por padrão ao executar diretamente
     realizar_login(usuario, senha, headless=False, debug=True)

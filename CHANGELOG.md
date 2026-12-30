@@ -1,5 +1,12 @@
 # Changelog
- 
+
+## [1.3.0] - 2026-12-30
+
+### Adicionado
+- **Autenticação 2FA via `bsoft-auth`**: `Automacao/Login.py` agora utiliza `BSoftAuthenticator` (com TOTP sincronizado e persistência de sessão em `data/sessao_bsoft.json`), injetando os cookies autenticados no `PlaywrightVPSClient` e renovando automaticamente se a sessão expirar.
+- **Dependência e Configuração**: adicionada `bsoft-auth` em `requirements.txt` e `BSOFT_MFA_SECRET` / `BSOFT_SESSION_PATH` em `.env.example`.
+- **Testes Unitários**: adicionado `tests/test_login_bsoft.py` cobrindo injeção de cookies, renovação em sessão expirada e erro quando `BSOFT_MFA_SECRET` está ausente.
+
 ## [1.2.1] - 2026-11-12
 
 ### Corrigido
