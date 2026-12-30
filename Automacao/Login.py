@@ -35,19 +35,6 @@ def _resolver_mfa_secret() -> str:
     return secret
 
 
-def _injetar_cookies_sessao(page: Any, auth: BSoftAuthenticator) -> None:
-    """Carrega storage_state salvo (ou autentica via 2FA) e injeta os cookies no contexto."""
-    state = auth.session_store.load(auth.config.usuario)
-    if state is None:
-        auth.renovar_sessao()
-        state = auth.session_store.load(auth.config.usuario)
-
-    cookies = (state or {}).get("cookies") or []
-    if not cookies:
-        raise RuntimeError("Nenhum cookie obtido após autenticação via bsoft-auth.")
-    page.context.add_cookies(cookies)
-
-
 def realizar_login_na_pagina(
     page: Any,
     usuario: str,
@@ -56,7 +43,7 @@ def realizar_login_na_pagina(
     debug: bool = True,
     authenticator: BSoftAuthenticator | None = None,
 ) -> None:
-    """Autentica no BSoft com 2FA via bsoft-auth e injeta a sessão na página Playwright."""
+    """Autentica no BSoft com 2FA via bsoft-auth usando a própria página Playwright ativa."""
     config_login = mapeamento or carregar_mapeamento()
     url_login = str(config_login.get("urls", {}).get("login") or "https://logtudo.e-login.net")
 
@@ -80,23 +67,17 @@ def realizar_login_na_pagina(
         auth = BSoftAuthenticator(cfg)
 
     url_destino = f"{auth.config.base_url}/versoes/versao5.0/"
-
-    for tentativa in (1, 2):
-        _injetar_cookies_sessao(page, auth)
+    state = auth.session_store.load(auth.config.usuario)
+    if state is not None and state.get("cookies"):
+        page.context.add_cookies(state["cookies"])
         page.goto(url_destino, wait_until="domcontentloaded")
         if not _is_login_or_mfa_url(page.url):
-            logger.info("✓ Login com 2FA concluído com sucesso via bsoft-auth!")
+            logger.info("✓ Sessão existente reutilizada com sucesso via bsoft-auth!")
             return
+        logger.warning("Sessão salva expirou; autenticando na página via bsoft-auth...")
 
-        logger.warning(
-            "Sessão salva redirecionou para login/2FA (tentativa %s); renovando via bsoft-auth...",
-            tentativa,
-        )
-        auth.renovar_sessao()
-
-    raise RuntimeError(
-        f"FALHA CRÍTICA NO LOGIN: sessão continuou inválida após renovação (URL: {page.url})."
-    )
+    auth.autenticar_pagina(page)
+    logger.info("✓ Login com 2FA concluído com sucesso via bsoft-auth!")
 
 
 def realizar_login(usuario: str, senha: str, headless: bool = False, debug: bool = True) -> None:

@@ -40,14 +40,14 @@ def test_realizar_login_na_pagina_reuses_valid_session(tmp_path: Path) -> None:
         session_path=tmp_path / "sessao.json",
     )
     auth = BSoftAuthenticator(cfg, session_store=store)
-    auth.renovar_sessao = MagicMock()  # type: ignore[method-assign]
+    auth.autenticar_pagina = MagicMock()  # type: ignore[method-assign]
 
     page = _FakePage(["https://logtudo.e-login.net/versoes/versao5.0/index.php"])
     realizar_login_na_pagina(page, "automacao", "123", debug=False, authenticator=auth)
 
     assert len(page.context.added_cookies) == 1
     assert page.context.added_cookies[0]["name"] == "PSD"
-    auth.renovar_sessao.assert_not_called()
+    auth.autenticar_pagina.assert_not_called()
 
 
 def test_realizar_login_na_pagina_renews_when_redirected_to_2fa(tmp_path: Path) -> None:
@@ -60,21 +60,14 @@ def test_realizar_login_na_pagina_renews_when_redirected_to_2fa(tmp_path: Path) 
         session_path=tmp_path / "sessao.json",
     )
     auth = BSoftAuthenticator(cfg, session_store=store)
-
-    def fake_renovar() -> dict[str, str]:
-        store.save("automacao", {"cookies": [{"name": "PSD", "value": "fresh", "domain": "logtudo.e-login.net", "path": "/"}]})
-        return {"PSD": "fresh"}
-
-    auth.renovar_sessao = MagicMock(side_effect=fake_renovar)  # type: ignore[method-assign]
+    auth.autenticar_pagina = MagicMock(return_value={"PSD": "fresh"})  # type: ignore[method-assign]
 
     page = _FakePage([
         "https://logtudo.e-login.net/versoes/versao5.0/rotinas_estrutura/autenticacao/montaTelaDuploFator.php",
-        "https://logtudo.e-login.net/versoes/versao5.0/index.php",
     ])
     realizar_login_na_pagina(page, "automacao", "123", debug=False, authenticator=auth)
 
-    assert auth.renovar_sessao.call_count == 1
-    assert page.context.added_cookies[-1]["value"] == "fresh"
+    assert auth.autenticar_pagina.call_count == 1
 
 
 def test_realizar_login_na_pagina_requires_mfa_secret(
